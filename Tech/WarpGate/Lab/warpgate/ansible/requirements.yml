@@ -1,0 +1,5 @@
+---
+collections:
+  - name: community.docker   # docker_compose_v2 (only needs the docker CLI on the target)
+  - name: community.general  # filesystem (data disk)
+  - name: ansible.posix      # mount (data disk), sysctl

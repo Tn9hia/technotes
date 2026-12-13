@@ -1,0 +1,5 @@
+---
+# Giai đoạn 1: false -> node này chỉ chạy OpenBao + HAProxy/keepalived, CHƯA có PostgreSQL standby.
+# Giai đoạn 2: đổi true rồi chạy:
+#   ansible-playbook site.yml --ask-vault-pass --tags postgresql --limit controllers
+pg_standby_enabled: false

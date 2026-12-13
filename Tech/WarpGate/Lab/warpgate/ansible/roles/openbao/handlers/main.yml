@@ -1,0 +1,17 @@
+---
+- name: Restart openbao
+  community.docker.docker_compose_v2:
+    project_src: "{{ bao_dir }}"
+    services: [openbao]
+    state: restarted
+  throttle: 1
+
+# Thư mục config được mount (không mount file) nên HAProxy thấy file mới; SIGHUP = graceful reload
+- name: Reload haproxy
+  ansible.builtin.command: docker kill -s HUP {{ haproxy_container }}
+  changed_when: true
+
+- name: Restart keepalived
+  ansible.builtin.service:
+    name: keepalived
+    state: restarted

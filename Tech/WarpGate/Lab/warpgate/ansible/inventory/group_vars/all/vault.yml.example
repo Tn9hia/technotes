@@ -1,0 +1,22 @@
+---
+# cp vault.yml.example vault.yml && điền giá trị && ansible-vault encrypt vault.yml
+# Password nên sinh bằng `openssl rand -hex 24` (chỉ [0-9a-f], không phải escape trong URL/.env/.pgpass)
+
+vault_registry_password: CHANGE_ME
+
+# PostgreSQL
+vault_pg_superuser_password: CHANGE_ME
+vault_pg_replication_password: CHANGE_ME
+vault_smgmt_db_password: CHANGE_ME
+vault_bao_db_password: CHANGE_ME
+
+# OpenBao static seal: 32 byte random dạng base64 -> `openssl rand -base64 32`
+# Mất key này = mất toàn bộ dữ liệu OpenBao. Escrow ra kho offline.
+vault_openbao_static_key_b64: CHANGE_ME
+
+# smgmt: `openssl rand -base64 32`, dùng chung cho mọi edge. Mất key = mất credential lưu trong DB.
+vault_smgmt_encryption_key: CHANGE_ME
+vault_smgmt_admin_password: CHANGE_ME
+
+# keepalived VRRP auth_pass cho VIP OpenBao: tối đa 8 ký tự (`openssl rand -hex 4`)
+vault_vrrp_controller_pass: CHANGE_ME

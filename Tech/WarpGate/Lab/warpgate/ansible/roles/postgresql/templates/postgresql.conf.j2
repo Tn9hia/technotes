@@ -1,0 +1,36 @@
+# Managed by Ansible - {{ inventory_hostname }} ({{ pg_role }})
+listen_addresses = '*'
+port = 5432
+max_connections = {{ pg_max_connections }}
+password_encryption = scram-sha-256
+
+shared_buffers = {{ pg_shared_buffers }}
+effective_cache_size = {{ pg_effective_cache_size }}
+
+ssl = on
+ssl_cert_file = '/etc/postgresql/tls/node.crt'
+ssl_key_file = '/etc/postgresql/tls/node.key'
+ssl_ca_file = '/etc/postgresql/tls/ca.crt'
+ssl_min_protocol_version = 'TLSv1.2'
+
+# Replication
+wal_level = replica
+max_wal_senders = 10
+max_replication_slots = 10
+wal_keep_size = {{ pg_wal_keep_size }}
+max_slot_wal_keep_size = {{ pg_max_slot_wal_keep_size }}
+hot_standby = on
+hot_standby_feedback = on
+# pg_dump trên standby không bị cancel bởi WAL replay (tối đa 15 phút)
+max_standby_streaming_delay = 900s
+{% if pg_role == 'standby' %}
+
+# Standby: kết nối primary, password lấy từ .pgpass
+primary_conninfo = 'host={{ pg_primary_fqdn }} port={{ pg_port }} user=replicator passfile=/var/lib/postgresql/.pgpass application_name={{ inventory_hostname }} sslmode=verify-full sslrootcert=/etc/postgresql/tls/ca.crt'
+primary_slot_name = '{{ pg_slot_name }}'
+{% endif %}
+
+# Logging: log_connections ghi IP nguồn, dùng để đối chiếu pg_hba
+log_connections = on
+log_disconnections = on
+log_line_prefix = '%m [%p] %q%u@%d %h '

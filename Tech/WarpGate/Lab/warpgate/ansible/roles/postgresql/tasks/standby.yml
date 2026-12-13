@@ -1,0 +1,70 @@
+---
+- name: Clone data from primary
+  when: not pg_version_file.stat.exists
+  block:
+    - name: Check replication slot on the primary
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - -u
+          - postgres
+          - "{{ pg_container }}"
+          - psql
+          - -XAtc
+          - "SELECT count(*) FROM pg_replication_slots WHERE slot_name = '{{ pg_slot_name }}'"
+      delegate_to: "{{ pg_primary_host }}"
+      register: pg_slot_check
+      changed_when: false
+
+    # - Container tạm chạy trên docker0, ra ngoài masquerade thành IP host -> khớp dòng replication trong pg_hba
+    # - Kết nối bằng FQDN primary (cert wildcard không có IP SAN); --add-host vì container không đọc /etc/hosts host
+    # - -C: pg_basebackup tự tạo slot ngay lúc clone (slot còn sót từ lần clone lỗi trước thì dùng lại)
+    # - Clone vào thư mục tạm, tạo standby.signal rồi mới đổi tên: data dir chỉ xuất hiện khi đã là standby
+    #   hoàn chỉnh, không bao giờ có trường hợp clone xong mà thiếu standby.signal (node lên như primary thứ 2)
+    # - Không tự xoá gì: pg_basebackup lỗi thì tự dọn thư mục nó tạo; còn sót <PGDATA>.clone thì dừng để xử lý tay
+    - name: Run pg_basebackup
+      ansible.builtin.command:
+        argv: >-
+          {{ ['docker', 'run', '--rm', '-u', pg_uid ~ ':' ~ pg_gid,
+              '-e', 'PGPASSFILE=/var/lib/postgresql/.pgpass',
+              '-e', 'CONNINFO=host=' ~ pg_primary_fqdn ~ ' port=' ~ pg_port
+                    ~ ' user=replicator sslmode=verify-full sslrootcert=/etc/postgresql/tls/ca.crt',
+              '-e', 'SLOT=' ~ pg_slot_name,
+              '-e', 'CREATE_SLOT=' ~ ('-C' if pg_slot_check.stdout == '0' else ''),
+              '-e', 'TARGET=' ~ pg_data,
+              '-v', pg_dir ~ '/data:/var/lib/postgresql',
+              '-v', pg_dir ~ '/tls:/etc/postgresql/tls:ro']
+             + (cluster_host_entries | map('join', ':') | map('regex_replace', '^', '--add-host=') | list)
+             + ['--entrypoint', 'sh', pg_image, '-c',
+                'set -e; TMP="$TARGET.clone"; '
+                ~ 'if [ -e "$TMP" ]; then echo "$TMP còn sót từ lần clone trước, kiểm tra rồi xoá tay" >&2; exit 1; fi; '
+                ~ 'pg_basebackup -d "$CONNINFO" -D "$TMP" -X stream -S "$SLOT" $CREATE_SLOT -c fast; '
+                ~ 'touch "$TMP/standby.signal"; chmod 0600 "$TMP/standby.signal"; mv "$TMP" "$TARGET"'] }}
+      changed_when: true
+
+# primary_conninfo / primary_slot_name nằm trong postgresql.conf của standby
+- name: Start PostgreSQL standby
+  community.docker.docker_compose_v2:
+    project_src: "{{ pg_dir }}"
+    state: present
+    wait: true
+    wait_timeout: 300
+
+- name: Check streaming replication on the primary
+  ansible.builtin.command:
+    argv:
+      - docker
+      - exec
+      - -u
+      - postgres
+      - "{{ pg_container }}"
+      - psql
+      - -XAtc
+      - "SELECT state FROM pg_stat_replication WHERE application_name = '{{ inventory_hostname }}'"
+  delegate_to: "{{ pg_primary_host }}"
+  register: pg_repl
+  until: pg_repl.stdout == 'streaming'
+  retries: 12
+  delay: 5
+  changed_when: false

@@ -1,0 +1,48 @@
+# Managed by Ansible
+name: smgmt-postgresql
+
+networks:
+  smgmt:
+    # Tạo ở bước base (subnet riêng từng node)
+    name: {{ docker_network }}
+    external: true
+
+services:
+  postgres:
+    image: {{ pg_image }}
+    container_name: {{ pg_container }}
+    hostname: {{ inventory_hostname }}-postgres
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    # PostgreSQL cần thời gian checkpoint + gửi hết WAL cho standby
+    stop_grace_period: 120s
+    shm_size: 1g
+    networks: [smgmt]
+    ports:
+      - "{{ node_ip }}:{{ pg_port }}:5432"
+    # Standby kết nối primary bằng FQDN (cert wildcard)
+    extra_hosts:
+{% for name, ip in cluster_host_entries %}
+      - "{{ name }}:{{ ip }}"
+{% endfor %}
+    env_file: .env
+    environment:
+      PGDATA: {{ pg_data }}
+    command:
+      - postgres
+      - -c
+      - config_file=/etc/postgresql/conf/postgresql.conf
+      - -c
+      - hba_file=/etc/postgresql/conf/pg_hba.conf
+    volumes:
+      - ./data:/var/lib/postgresql
+      # Mount thư mục (không mount từng file): file sửa bởi Ansible có inode mới,
+      # mount file đơn lẻ thì container vẫn thấy bản cũ và pg_reload_conf() không có tác dụng
+      - ./conf:/etc/postgresql/conf:ro
+      - ./tls:/etc/postgresql/tls:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "5432"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s

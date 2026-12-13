@@ -1,0 +1,197 @@
+---
+# Áp dụng cho cả 4 VM: hostname, /etc/hosts, mạng /32, NTP/DNS, sysctl, data disk,
+# Docker (bridge riêng từng node), login Harbor, trust Root CA của cert wildcard.
+
+- name: Set hostname
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+
+- name: Cluster nodes and VIP names in /etc/hosts
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} SMGMT (ansible)"
+    block: |
+      {% for name, ip in cluster_host_entries %}
+      {{ ip }} {{ name }} {{ name.split('.')[0] }}
+      {% endfor %}
+      {% for line in extra_hosts_entries %}
+      {{ line }}
+      {% endfor %}
+
+# ---------- Mạng /32 ----------
+- name: Network /32
+  when: net_manage | bool
+  block:
+    - name: Stop cloud-init from rewriting the network config
+      ansible.builtin.copy:
+        dest: /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+        content: "network: {config: disabled}\n"
+        mode: "0644"
+
+    - name: Remove conflicting netplan files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ net_remove_files }}"
+      notify: Apply netplan
+
+    - name: Netplan /32 with on-link gateway
+      ansible.builtin.template:
+        src: base/netplan.yaml.j2
+        dest: /etc/netplan/50-smgmt.yaml
+        mode: "0600"
+      notify: Apply netplan
+
+    - name: Validate netplan before applying
+      ansible.builtin.command: netplan generate
+      changed_when: false
+
+- name: Apply network now
+  ansible.builtin.meta: flush_handlers
+
+# ---------- NTP / DNS / sysctl ----------
+- name: Systemd drop-in directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - /etc/systemd/timesyncd.conf.d
+    - /etc/systemd/resolved.conf.d
+
+- name: NTP servers
+  ansible.builtin.copy:
+    dest: /etc/systemd/timesyncd.conf.d/50-smgmt.conf
+    content: |
+      [Time]
+      NTP={{ ntp_servers | join(' ') }}
+    mode: "0644"
+  notify: Restart timesyncd
+
+- name: DNS servers
+  ansible.builtin.copy:
+    dest: /etc/systemd/resolved.conf.d/50-smgmt.conf
+    content: |
+      [Resolve]
+      DNS={{ dns_servers | join(' ') }}
+    mode: "0644"
+  notify: Restart resolved
+
+- name: Sysctl
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/90-smgmt.conf
+    content: |
+      net.ipv4.conf.all.accept_redirects = 0
+      net.ipv4.conf.default.accept_redirects = 0
+      # PostgreSQL bị swap thì latency nhảy vọt
+      vm.swappiness = 1
+    mode: "0644"
+  notify: Reload sysctl
+
+# ---------- Data disk ----------
+- name: Data disk
+  when: data_disk | length > 0
+  block:
+    - name: Create XFS (skipped if the disk already has a filesystem)
+      community.general.filesystem:
+        dev: "{{ data_disk }}"
+        fstype: xfs
+        opts: -L smgmtdata
+
+    - name: Mount data disk
+      ansible.posix.mount:
+        path: "{{ base_dir }}"
+        src: LABEL=smgmtdata
+        fstype: xfs
+        opts: defaults,noatime
+        state: mounted
+
+# ---------- Docker ----------
+- name: /etc/docker directory
+  ansible.builtin.file:
+    path: /etc/docker
+    state: directory
+    mode: "0755"
+
+# Ghi daemon.json TRƯỚC khi cài để Docker không bao giờ chạy với pool 172.17-172.31 (đụng 172.29.x)
+- name: Docker daemon.json
+  ansible.builtin.template:
+    src: base/daemon.json.j2
+    dest: /etc/docker/daemon.json
+    mode: "0644"
+  notify: Restart docker
+
+- name: Install packages
+  ansible.builtin.apt:
+    name: [docker.io, docker-compose-v2, jq, curl, socat, postgresql-client]
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Enable docker
+  ansible.builtin.service:
+    name: docker
+    enabled: true
+    state: started
+
+- name: Apply docker config now
+  ansible.builtin.meta: flush_handlers
+
+- name: Harbor CA for docker
+  when: registry_ca_file | length > 0
+  block:
+    - name: Harbor CA directory
+      ansible.builtin.file:
+        path: "/etc/docker/certs.d/{{ registry }}"
+        state: directory
+        mode: "0755"
+
+    - name: Harbor CA
+      ansible.builtin.copy:
+        src: "{{ registry_ca_file }}"
+        dest: "/etc/docker/certs.d/{{ registry }}/ca.crt"
+        mode: "0644"
+
+- name: Login Harbor
+  ansible.builtin.command:
+    argv: [docker, login, "{{ registry }}", -u, "{{ registry_user }}", --password-stdin]
+    stdin: "{{ registry_password }}"
+  changed_when: false
+  no_log: true
+
+- name: Check docker network
+  ansible.builtin.command: docker network inspect {{ docker_network }}
+  register: base_net
+  changed_when: false
+  failed_when: false
+
+- name: Create docker network
+  ansible.builtin.command: >-
+    docker network create --driver bridge
+    --subnet {{ docker_subnet }} --gateway {{ docker_gateway }}
+    --opt com.docker.network.bridge.name=br-smgmt
+    {{ docker_network }}
+  when: base_net.rc != 0
+  changed_when: true
+
+# ---------- Root CA của cert wildcard ----------
+- name: Project directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ base_dir }}"
+    - "{{ pki_dir }}"
+
+- name: CA certificate for containers
+  ansible.builtin.copy:
+    src: "{{ tls_local_dir }}/{{ tls_ca_file }}"
+    dest: "{{ pki_dir }}/ca.crt"
+    mode: "0644"
+
+- name: CA in the host trust store
+  ansible.builtin.copy:
+    src: "{{ tls_local_dir }}/{{ tls_ca_file }}"
+    dest: /usr/local/share/ca-certificates/smgmt-ca.crt
+    mode: "0644"
+  notify: Update CA certificates

@@ -9,12 +9,12 @@ Related: [[iam--directory-ldap-ad]], [[iam--authentication]]
 
 ## 0. Bối cảnh & quyết định scope lab này
 
-| Câu hỏi | Quyết định cho lab-01 |
-|---|---|
-| authentik đã deploy chưa? | Đã chạy sẵn qua docker (CE, latest) tại `auth-02.lab.internal` — lab này **không** cover phần docker-compose deploy |
-| Giao thức LDAP | **Plain `ldap://` (port 389)** — chỉ để test nhanh trong lab đóng, **không dùng ngoài môi trường test** (xem cảnh báo §1.3) |
-| Scope sync | Chỉ **`OU=Horizon`** (không sync toàn domain `lab.internal`) |
-| Password writeback | **Không** — chỉ read-only sync (authentik đọc user/group từ AD để login, không ghi ngược password về AD) |
+| Câu hỏi                   | Quyết định cho lab-01                                                                                                       |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| authentik đã deploy chưa? | Đã chạy sẵn qua docker (CE, latest) tại `auth-02.lab.internal` — lab này **không** cover phần docker-compose deploy         |
+| Giao thức LDAP            | **Plain `ldap://` (port 389)** — chỉ để test nhanh trong lab đóng, **không dùng ngoài môi trường test** (xem cảnh báo §1.3) |
+| Scope sync                | Chỉ **`OU=Horizon`** (không sync toàn domain `lab.internal`)                                                                |
+| Password writeback        | **Không** — chỉ read-only sync (authentik đọc user/group từ AD để login, không ghi ngược password về AD)                    |
 
 **Môi trường:**
 - Domain: `lab.internal`

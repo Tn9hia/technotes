@@ -1,0 +1,85 @@
+---
+# ============================================================
+# Biến dùng chung. Secret nằm trong vault.yml (ansible-vault).
+# ============================================================
+
+# ---------- Đường dẫn ----------
+base_dir: /opt/docker-compose            # Data disk mount vào đây (nếu khai data_disk)
+pki_dir: "{{ base_dir }}/pki"            # ca.crt trên mọi node
+local_credentials_dir: "{{ playbook_dir }}/.credentials"  # OpenBao init output, AppRole
+
+# ---------- Cert wildcard *.{{ domain }} (để sẵn trong project) ----------
+tls_local_dir: "{{ playbook_dir }}/files/tls"
+tls_cert_file: tls.crt     # fullchain
+tls_key_file: tls.key      # nên ansible-vault encrypt
+tls_ca_file: ca.crt        # Root CA để verify
+
+# ---------- Tên miền ----------
+# Cert wildcard chỉ khớp 1 label: <tên>.{{ domain }}. Mọi kết nối TLS đều đi bằng tên, không bằng IP.
+domain: lab.internal
+# Tên user dùng để vào smgmt (external_host trong smgmt.yaml). Không có LB phía edge:
+# DNS trỏ tên này về IP 1 edge (hoặc round-robin 2 edge), user vào thẳng https://<tên>:8888
+smgmt_external_host: "smgmt-pam.{{ domain }}"
+bao_fqdn: "smgmt-bao.{{ domain }}"              # -> VIP controller, endpoint OpenBao
+
+# ---------- VIP OpenBao (HAProxy container + keepalived trên 2 controller) ----------
+controller_vip: 172.29.10.83
+
+# ---------- Node / mạng /32 ----------
+node_ip: "{{ ansible_host }}"
+node_fqdn: "{{ inventory_hostname }}.{{ domain }}"
+net_manage: true                 # false = không đụng netplan (VM đã có IP /32 sẵn)
+net_interface: ens33
+net_gateway: 172.29.10.250       # Gateway on-link (router smgmt-frr)
+# File netplan cũ cần xoá để không cấu hình trùng ens33, ví dụ ["/etc/netplan/50-cloud-init.yaml"]
+net_remove_files: []
+ntp_servers: [172.29.25.1, 172.29.25.2]
+dns_servers: [172.29.25.95]
+extra_hosts_entries:
+  - "172.29.70.107 rd-harbor-secops.servicemicro.net"
+# Disk data trống, ví dụ /dev/sdb. Để rỗng = không format/mount.
+# Module filesystem KHÔNG format lại disk đã có filesystem.
+data_disk: ""
+
+# Tên -> IP cho /etc/hosts của host VÀ extra_hosts của container (container không đọc /etc/hosts host).
+# Dạng [[fqdn, ip], ...]: 4 node + VIP OpenBao
+cluster_nodes: "{{ groups['controllers'] + groups['edges'] }}"
+cluster_host_entries: >-
+  {{ cluster_nodes | product(['.' ~ domain]) | map('join')
+     | zip(cluster_nodes | map('extract', hostvars, 'node_ip')) | list
+     + [[bao_fqdn, controller_vip]] }}
+
+# ---------- Docker ----------
+docker_bip: 10.250.0.1/24
+docker_address_pool: 10.251.0.0/16
+docker_network: smgmt
+# Subnet riêng từng node: octet 3 = octet cuối IP host (10.250.81.0/24, 10.250.82.0/24, ...)
+docker_subnet: "10.250.{{ node_ip.split('.')[3] }}.0/24"
+docker_gateway: "10.250.{{ node_ip.split('.')[3] }}.1"
+
+# ---------- Registry ----------
+registry: rd-harbor-secops.servicemicro.net
+registry_user: trainee
+registry_password: "{{ vault_registry_password }}"
+registry_ca_file: ""   # Đường dẫn trên control node tới CA của Harbor, nếu Harbor không dùng CA public
+
+# ---------- Image ----------
+pg_image: "{{ registry }}/docker.io/library/postgres:18"
+bao_image: "{{ registry }}/docker.io/openbao/openbao:2.7.2"
+smgmt_image: "{{ registry }}/infra/smgmt:20261201"
+haproxy_image: "{{ registry }}/docker.io/library/haproxy:2.8"
+
+# ---------- PostgreSQL (dùng chung: postgresql, openbao, smgmt) ----------
+pg_primary_host: "{{ groups['controllers'][0] }}"
+pg_primary_ip: "{{ hostvars[pg_primary_host].node_ip }}"
+pg_primary_fqdn: "{{ pg_primary_host }}.{{ domain }}"
+pg_port: 5432
+smgmt_db_name: smgmt
+smgmt_db_user: smgmt
+smgmt_db_password: "{{ vault_smgmt_db_password }}"
+bao_db_name: smgmt_bao
+bao_db_user: smgmt_bao
+bao_db_password: "{{ vault_bao_db_password }}"
+
+# ---------- OpenBao ----------
+bao_port: 8200

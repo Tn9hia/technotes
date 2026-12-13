@@ -1,0 +1,107 @@
+---
+- name: Check local init file
+  ansible.builtin.stat:
+    path: "{{ bao_init_file }}"
+  delegate_to: localhost
+  become: false
+  register: bao_init_local
+
+- name: Skip configure (no root token)
+  ansible.builtin.debug:
+    msg: >-
+      Không có {{ bao_init_file }} và không truyền bao_root_token -> bỏ qua cấu hình KV/AppRole.
+  when: bao_root_token is not defined and not bao_init_local.stat.exists
+
+- name: Configure KV + AppRole
+  when: bao_root_token is defined or bao_init_local.stat.exists
+  environment:
+    # docker exec -e BAO_TOKEN (không có giá trị) lấy từ env này -> token không nằm trong argv
+    BAO_TOKEN: >-
+      {{ bao_root_token if bao_root_token is defined
+         else (lookup('ansible.builtin.file', bao_init_file) | from_json).root_token }}
+  block:
+    - name: List secret engines
+      ansible.builtin.command: docker exec -e BAO_TOKEN {{ bao_container }} bao secrets list -format=json
+      register: bao_mounts
+      changed_when: false
+
+    - name: Enable KV v2 at {{ bao_kv_mount }}/
+      ansible.builtin.command: docker exec -e BAO_TOKEN {{ bao_container }} bao secrets enable -path={{ bao_kv_mount }} -version=2 kv
+      when: (bao_kv_mount ~ '/') not in (bao_mounts.stdout | from_json)
+      changed_when: true
+
+    - name: Read-only policy {{ bao_policy_name }}
+      ansible.builtin.command:
+        argv: [docker, exec, -i, -e, BAO_TOKEN, "{{ bao_container }}", bao, policy, write, "{{ bao_policy_name }}", "-"]
+        stdin: |
+          path "{{ bao_kv_mount }}/data/*" {
+            capabilities = ["read"]
+          }
+          path "{{ bao_kv_mount }}/metadata/*" {
+            capabilities = ["read", "list"]
+          }
+      changed_when: false
+
+    - name: List auth methods
+      ansible.builtin.command: docker exec -e BAO_TOKEN {{ bao_container }} bao auth list -format=json
+      register: bao_auths
+      changed_when: false
+
+    - name: Enable AppRole
+      ansible.builtin.command: docker exec -e BAO_TOKEN {{ bao_container }} bao auth enable approle
+      when: "'approle/' not in (bao_auths.stdout | from_json)"
+      changed_when: true
+
+    - name: AppRole {{ bao_approle_name }}
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - -e
+          - BAO_TOKEN
+          - "{{ bao_container }}"
+          - bao
+          - write
+          - "auth/approle/role/{{ bao_approle_name }}"
+          - "token_policies={{ bao_policy_name }}"
+          - "token_ttl={{ bao_token_ttl }}"
+          - "token_max_ttl={{ bao_token_max_ttl }}"
+          - secret_id_ttl=0
+          - secret_id_num_uses=0
+          - "token_bound_cidrs={{ bao_approle_cidrs | join(',') }}"
+          - "secret_id_bound_cidrs={{ bao_approle_cidrs | join(',') }}"
+      changed_when: false
+
+    - name: Check local AppRole file
+      ansible.builtin.stat:
+        path: "{{ bao_approle_file }}"
+      delegate_to: localhost
+      become: false
+      register: bao_approle_local
+
+    - name: Issue role_id + secret_id (only if not saved yet)
+      when: not bao_approle_local.stat.exists
+      block:
+        - name: Read role_id
+          ansible.builtin.command: >-
+            docker exec -e BAO_TOKEN {{ bao_container }}
+            bao read -field=role_id auth/approle/role/{{ bao_approle_name }}/role-id
+          register: bao_role_id
+          changed_when: false
+
+        - name: Generate secret_id
+          ansible.builtin.command: >-
+            docker exec -e BAO_TOKEN {{ bao_container }}
+            bao write -f -field=secret_id auth/approle/role/{{ bao_approle_name }}/secret-id
+          register: bao_secret_id
+          changed_when: true
+          no_log: true
+
+        - name: Save AppRole credentials on the control node
+          ansible.builtin.copy:
+            content: "{{ {'role_id': bao_role_id.stdout, 'secret_id': bao_secret_id.stdout} | to_nice_json }}"
+            dest: "{{ bao_approle_file }}"
+            mode: "0600"
+          delegate_to: localhost
+          become: false
+          no_log: true

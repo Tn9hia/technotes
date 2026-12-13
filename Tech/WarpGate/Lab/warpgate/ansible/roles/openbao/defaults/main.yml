@@ -1,0 +1,52 @@
+---
+bao_dir: "{{ base_dir }}/openbao"
+bao_container: smgmt-openbao
+bao_cluster_port: 8201
+bao_init_host: "{{ groups['controllers'][0] }}"
+
+# Storage: luôn ghi thẳng vào primary (FQDN -> IP host), dù OpenBao nằm node nào
+bao_pg_url: >-
+  postgres://{{ bao_db_user }}:{{ bao_db_password | urlencode }}@{{ pg_primary_fqdn }}:{{ pg_port }}/{{ bao_db_name
+  }}?sslmode=verify-full&sslrootcert=/openbao/tls/ca.crt
+
+# Static seal: 2 node dùng chung storage nên phải chung key
+bao_static_key_id: smgmt-static-1
+bao_static_key_b64: "{{ vault_openbao_static_key_b64 }}"
+bao_static_key_path: "{{ bao_dir }}/secrets/unseal-static-1.key"
+
+# Recovery key khi init (auto-unseal nên là recovery key, không phải unseal key)
+bao_recovery_shares: 5
+bao_recovery_threshold: 3
+bao_init_file: "{{ local_credentials_dir }}/openbao-init.json"
+
+# Audit log khai trong openbao.hcl: OpenBao 2.x tắt "bao audit enable" qua API mặc định
+bao_audit_enabled: true
+
+# ---------- Cấu hình KV + AppRole cho smgmt ----------
+# Cần root token: lấy từ bao_init_file, hoặc truyền -e bao_root_token=... (vd sau khi đã chuyển file ra kho secret)
+bao_configure: true
+bao_kv_mount: smgmt
+bao_policy_name: smgmt-policy
+bao_approle_name: smgmt
+bao_token_ttl: 1h
+bao_token_max_ttl: 4h
+# smgmt gọi OpenBao qua VIP controller -> OpenBao chỉ thấy nguồn là HAProxy controller:
+#  - HAProxy gọi sang node kia: IP host controller
+#  - HAProxy gọi OpenBao cùng node: gateway bridge (masquerade src-type LOCAL)
+bao_approle_cidrs: >-
+  {{ (groups['controllers'] | map('extract', hostvars, 'node_ip') | list
+      + groups['controllers'] | map('extract', hostvars, 'docker_gateway') | list)
+     | map('regex_replace', '$', '/32') | list }}
+bao_approle_file: "{{ local_credentials_dir }}/openbao-approle-{{ bao_approle_name }}.json"
+
+# ---------- VIP OpenBao: HAProxy (container, host network) + keepalived (systemd trên host) ----------
+# smgmt gọi https://{{ bao_fqdn }}:8200 -> VIP -> HAProxy TCP passthrough -> OpenBao node còn sống
+bao_vip: "{{ controller_vip }}"
+bao_vrid: 83
+bao_vrrp_pass: "{{ vault_vrrp_controller_pass }}"   # <= 8 ký tự
+bao_vrrp_interface: "{{ net_interface }}"
+bao_vrrp_peers: "{{ groups['controllers'] | difference([inventory_hostname]) }}"
+# Node đầu group priority cao nhất (lên MASTER lần đầu); sau đó nopreempt -> VIP nằm yên
+bao_vrrp_priority: "{{ 100 - groups['controllers'].index(inventory_hostname) * 10 }}"
+haproxy_container: smgmt-haproxy
+haproxy_health_port: 8404   # 127.0.0.1:8404/healthz, keepalived track script

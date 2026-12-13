@@ -1,0 +1,4 @@
+# OpenBao init output, AppRole secret (generated on the control node)
+.credentials/
+# ansible-lint cache
+.ansible/

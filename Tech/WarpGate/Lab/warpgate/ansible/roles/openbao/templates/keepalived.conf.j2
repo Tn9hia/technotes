@@ -1,0 +1,42 @@
+# Managed by Ansible - {{ inventory_hostname }}
+# VIP {{ bao_vip }} ({{ bao_fqdn }}) theo HAProxy: HAProxy lỗi healthz -> FAULT -> nhả VIP
+global_defs {
+  router_id {{ inventory_hostname }}
+  enable_script_security
+  script_user root
+}
+
+vrrp_script chk_haproxy {
+  # Health check thật qua HAProxy, không chỉ "process còn sống"
+  script "/usr/bin/curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:{{ haproxy_health_port }}/healthz"
+  interval 2
+  fall 2
+  rise 2
+}
+
+vrrp_instance VI_SMGMT_BAO {
+  # Cả 2 node BACKUP + nopreempt: VIP không tự chạy về sau khi node cũ sống lại
+  state BACKUP
+  nopreempt
+  interface {{ bao_vrrp_interface }}
+  virtual_router_id {{ bao_vrid }}
+  priority {{ bao_vrrp_priority }}
+  advert_int 1
+  # VRRP unicast: không phụ thuộc multicast trong port group
+  unicast_src_ip {{ node_ip }}
+  unicast_peer {
+{% for h in bao_vrrp_peers %}
+    {{ hostvars[h].node_ip }}
+{% endfor %}
+  }
+  authentication {
+    auth_type PASS
+    auth_pass {{ bao_vrrp_pass }}
+  }
+  virtual_ipaddress {
+    {{ bao_vip }}/32 dev {{ bao_vrrp_interface }}
+  }
+  track_script {
+    chk_haproxy
+  }
+}

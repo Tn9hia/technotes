@@ -1,0 +1,37 @@
+# Managed by Ansible - giống nhau trên mọi controller; phần khác nhau nằm ở env trong compose
+ui            = true
+cluster_name  = "smgmt-bao"
+# Storage là PostgreSQL, không có dữ liệu local
+disable_mlock = true
+
+storage "postgresql" {
+  # connection_url: env BAO_PG_CONNECTION_URL; api_addr/cluster_addr: env BAO_API_ADDR/BAO_CLUSTER_ADDR
+  ha_enabled = "true"
+  table      = "openbao_kv_store"
+  ha_table   = "openbao_ha_locks"
+}
+
+seal "static" {
+  current_key_id = "{{ bao_static_key_id }}"
+  current_key    = "file:///openbao/secrets/{{ bao_static_key_path | basename }}"
+}
+
+listener "tcp" {
+  # Bind mọi interface trong container; host chỉ publish ra IP host
+  address         = "0.0.0.0:8200"
+  cluster_address = "0.0.0.0:8201"
+  tls_cert_file   = "/openbao/tls/node.crt"
+  tls_key_file    = "/openbao/tls/node.key"
+  tls_min_version = "tls12"
+}
+{% if bao_audit_enabled %}
+
+# Audit device khai báo trong config (API "bao audit enable" bị tắt mặc định)
+# Không ghi được audit log (disk đầy, sai quyền) thì OpenBao từ chối mọi request
+audit "file" "file" {
+  description = "File audit log"
+  options {
+    file_path = "/openbao/logs/audit.log"
+  }
+}
+{% endif %}

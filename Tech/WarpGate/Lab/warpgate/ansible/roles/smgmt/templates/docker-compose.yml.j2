@@ -1,0 +1,44 @@
+# Managed by Ansible
+name: smgmt
+
+networks:
+  smgmt:
+    name: {{ docker_network }}
+    external: true
+
+services:
+  warpgate:
+    image: {{ smgmt_image }}
+    container_name: {{ smgmt_container }}
+    hostname: {{ inventory_hostname }}-warpgate
+    user: "{{ smgmt_uid }}:{{ smgmt_gid }}"
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 30s
+    networks: [smgmt]
+    ports:
+{% for p in smgmt_publish_ports %}
+      - "{{ node_ip }}:{{ p }}:{{ p }}"
+{% endfor %}
+    # DB primary (FQDN) và OpenBao VIP ({{ bao_fqdn }}) phân giải bằng extra_hosts
+    extra_hosts:
+{% for name, ip in cluster_host_entries %}
+      - "{{ name }}:{{ ip }}"
+{% endfor %}
+    # Image whitelabel chỉ đọc SMGMT_*; WARPGATE_* bị bỏ qua không báo lỗi
+    env_file: .env
+    environment:
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+    # Không truyền command/--config: image mặc định cmd=[run], SMGMT_CONFIG=/data/smgmt.yaml
+    healthcheck:
+      test: ["CMD", "smgmt", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    volumes:
+      - ./data:/data
+      - ./tls:/etc/smgmt/tls:ro
+      - {{ pki_dir }}:/etc/smgmt-pki:ro
+      # Trust store host đã có Root CA (bước base) -> smgmt verify được OpenBao/PostgreSQL
+      - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro

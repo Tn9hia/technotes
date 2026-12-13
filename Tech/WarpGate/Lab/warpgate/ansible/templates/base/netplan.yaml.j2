@@ -1,0 +1,14 @@
+# Managed by Ansible
+network:
+  version: 2
+  ethernets:
+    {{ net_interface }}:
+      dhcp4: false
+      addresses: [{{ node_ip }}/32]
+      routes:
+        # /32 không có connected subnet -> khai gateway nằm trực tiếp trên NIC
+        - to: default
+          via: {{ net_gateway }}
+          on-link: true
+          # Luôn dùng IP host làm IP nguồn (pg_hba, AppRole CIDR, from= trên target)
+          from: {{ node_ip }}

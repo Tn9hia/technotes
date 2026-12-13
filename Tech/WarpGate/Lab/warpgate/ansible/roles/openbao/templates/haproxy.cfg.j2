@@ -1,0 +1,37 @@
+# Managed by Ansible - giống nhau trên mọi controller
+# VIP {{ bao_vip }} ({{ bao_fqdn }}):{{ bao_port }} -> OpenBao các controller, TCP passthrough (TLS end-to-end)
+global
+  log stdout format raw local0
+  maxconn 4000
+  stats socket /var/run/haproxy/admin.sock mode 660 level admin
+  ssl-default-server-options ssl-min-ver TLSv1.2
+
+defaults
+  log global
+  mode tcp
+  option tcplog
+  timeout connect 3s
+  timeout client 30m
+  timeout server 30m
+  timeout check 3s
+
+# Health endpoint cho keepalived track script
+frontend fe_health
+  mode http
+  bind 127.0.0.1:{{ haproxy_health_port }}
+  monitor-uri /healthz
+
+frontend fe_bao
+  bind {{ bao_vip }}:{{ bao_port }}
+  default_backend be_bao
+
+backend be_bao
+  option httpchk
+  # standbyok=true: node standby trả 200 và forward sang active; node sealed/chết bị loại
+  http-check send meth GET uri /v1/sys/health?standbyok=true
+  http-check expect status 200
+  balance first
+  default-server inter 3s fall 2 rise 2 check-ssl verify required ca-file /etc/smgmt-tls/ca.crt check-sni {{ bao_fqdn }} verifyhost {{ bao_fqdn }}
+{% for h in groups['controllers'] %}
+  server {{ h }} {{ hostvars[h].node_ip }}:{{ bao_port }} check
+{% endfor %}

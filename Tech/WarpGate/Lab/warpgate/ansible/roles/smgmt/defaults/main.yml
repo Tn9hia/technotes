@@ -1,0 +1,45 @@
+---
+smgmt_dir: "{{ base_dir }}/smgmt"
+smgmt_container: smgmt-warpgate
+# Edge chạy unattended-setup (migration DB + tạo admin). Data dir của node này được copy sang edge khác
+smgmt_bootstrap_host: "{{ groups['edges'][0] }}"
+
+smgmt_encryption_key: "{{ vault_smgmt_encryption_key }}"
+smgmt_admin_password: "{{ vault_smgmt_admin_password }}"
+
+# smgmt gọi thẳng PostgreSQL primary bằng FQDN (cert wildcard). OpenBao thì qua VIP: https://{{ bao_fqdn }}:8200
+smgmt_database_url: >-
+  postgres://{{ smgmt_db_user }}:{{ smgmt_db_password | urlencode }}@{{ pg_primary_fqdn }}:{{ pg_port }}/{{ smgmt_db_name
+  }}?sslmode=verify-full&sslrootcert=/etc/smgmt-pki/ca.crt
+
+# Port publish ra IP host: http, ssh, mysql, postgres, kubernetes, rdp
+smgmt_http_port: 8888
+smgmt_ssh_port: 2222
+smgmt_publish_ports: [8888, 2222, 33306, 55432, 8443, 3389]
+
+# Merge đệ quy vào data/smgmt.yaml mà unattended-setup sinh ra (giữ nguyên các key khác).
+# Bind 0.0.0.0 TRONG container: host đã giới hạn bằng ports NODE_IP:...
+# User vào thẳng smgmt (không có LB/HAProxy phía edge) -> tắt PROXY protocol và X-Forwarded-*.
+# Listener Kubernetes (8443) / RDP (3389): thêm key vào đây khi đã xác nhận tên key của image.
+smgmt_config_overrides:
+  external_host: "{{ smgmt_external_host }}"
+  ssh:
+    enable: true
+    listen: "0.0.0.0:{{ smgmt_ssh_port }}"
+    proxy_protocol: false
+  http:
+    enable: true
+    listen: "0.0.0.0:{{ smgmt_http_port }}"
+    certificate: /etc/smgmt/tls/tls.crt
+    key: /etc/smgmt/tls/tls.key
+    proxy_protocol: false
+    # Không có proxy phía trước: không tin X-Forwarded-* do client tự gửi
+    trust_x_forwarded_headers: false
+  mysql:
+    enable: true
+    listen: "0.0.0.0:33306"
+    proxy_protocol: false
+  postgres:
+    enable: true
+    listen: "0.0.0.0:55432"
+    proxy_protocol: false

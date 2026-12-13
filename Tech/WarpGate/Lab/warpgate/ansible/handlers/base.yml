@@ -1,0 +1,36 @@
+---
+- name: Apply netplan
+  ansible.builtin.command: netplan apply
+  async: 60
+  poll: 0
+  changed_when: true
+  listen: Apply netplan
+
+- name: Wait for SSH after netplan apply
+  ansible.builtin.wait_for_connection:
+    delay: 5
+    timeout: 90
+  listen: Apply netplan
+
+- name: Restart timesyncd
+  ansible.builtin.service:
+    name: systemd-timesyncd
+    state: restarted
+
+- name: Restart resolved
+  ansible.builtin.service:
+    name: systemd-resolved
+    state: restarted
+
+- name: Reload sysctl
+  ansible.builtin.command: sysctl --system
+  changed_when: true
+
+- name: Restart docker
+  ansible.builtin.service:
+    name: docker
+    state: restarted
+
+- name: Update CA certificates
+  ansible.builtin.command: update-ca-certificates
+  changed_when: true

@@ -1,0 +1,254 @@
+---
+- name: Pull OpenBao image
+  ansible.builtin.command: docker pull {{ bao_image }}
+  register: bao_pull
+  changed_when: "'Downloaded newer image' in bao_pull.stdout"
+
+- name: Pull HAProxy image
+  ansible.builtin.command: docker pull {{ haproxy_image }}
+  register: haproxy_pull
+  changed_when: "'Downloaded newer image' in haproxy_pull.stdout"
+
+- name: Read UID/GID of user openbao in the image
+  ansible.builtin.command: >-
+    docker run --rm --entrypoint sh {{ bao_image }} -c 'echo "$(id -u openbao):$(id -g openbao)"'
+  register: bao_ids
+  changed_when: false
+
+- name: Read UID of the HAProxy image user
+  ansible.builtin.command: >-
+    docker run --rm --entrypoint sh {{ haproxy_image }} -c 'id -u'
+  register: haproxy_ids
+  changed_when: false
+
+- name: Set openbao/haproxy UID/GID
+  ansible.builtin.set_fact:
+    bao_uid: "{{ bao_ids.stdout.split(':')[0] }}"
+    bao_gid: "{{ bao_ids.stdout.split(':')[1] }}"
+    haproxy_uid: "{{ haproxy_ids.stdout }}"
+
+- name: Directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default('root') }}"
+    group: "{{ item.group | default('root') }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ bao_dir }}", mode: "0750" }
+    - { path: "{{ bao_dir }}/config", mode: "0755" }
+    - { path: "{{ bao_dir }}/tls", mode: "0755" }
+    - { path: "{{ bao_dir }}/secrets", owner: "{{ bao_uid }}", group: "{{ bao_gid }}", mode: "0750" }
+    - { path: "{{ bao_dir }}/logs", owner: "{{ bao_uid }}", group: "{{ bao_gid }}", mode: "0750" }
+    - { path: "{{ bao_dir }}/haproxy", mode: "0755" }
+    # Stats socket (socat), container chạy bằng user haproxy
+    - { path: "{{ bao_dir }}/haproxy-run", owner: "{{ haproxy_uid }}", mode: "0750" }
+
+- name: TLS (cert wildcard)
+  ansible.builtin.copy:
+    src: "{{ tls_local_dir }}/{{ item.src }}"
+    dest: "{{ bao_dir }}/tls/{{ item.dest }}"
+    owner: "{{ bao_uid }}"
+    group: "{{ bao_gid }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: "{{ tls_ca_file }}", dest: ca.crt, mode: "0644" }
+    - { src: "{{ tls_cert_file }}", dest: node.crt, mode: "0644" }
+    - { src: "{{ tls_key_file }}", dest: node.key, mode: "0600" }
+  loop_control:
+    label: "{{ item.dest }}"
+  notify: Restart openbao
+
+# Ghi 1 lần (creates): đổi key trên cụm đang chạy = OpenBao không giải mã được storage
+- name: Static seal key (32 raw bytes, only written if missing)
+  ansible.builtin.shell: |
+    set -o pipefail
+    umask 077
+    printf '%s' "$KEY_B64" | base64 -d > {{ bao_static_key_path | quote }}
+  args:
+    creates: "{{ bao_static_key_path }}"
+    executable: /bin/bash
+  environment:
+    KEY_B64: "{{ bao_static_key_b64 }}"
+  no_log: true
+
+- name: Static seal key permissions
+  ansible.builtin.file:
+    path: "{{ bao_static_key_path }}"
+    owner: "{{ bao_uid }}"
+    group: "{{ bao_gid }}"
+    mode: "0400"
+
+- name: Check static seal key size
+  ansible.builtin.stat:
+    path: "{{ bao_static_key_path }}"
+  register: bao_key_stat
+
+- name: Static seal key must be 32 bytes
+  ansible.builtin.assert:
+    that: bao_key_stat.stat.size == 32
+    fail_msg: "{{ bao_static_key_path }} có {{ bao_key_stat.stat.size }} byte, cần 32 (vault_openbao_static_key_b64 = openssl rand -base64 32)"
+    quiet: true
+
+- name: Config openbao.hcl
+  ansible.builtin.template:
+    src: openbao.hcl.j2
+    dest: "{{ bao_dir }}/config/openbao.hcl"
+    owner: "{{ bao_uid }}"
+    group: "{{ bao_gid }}"
+    mode: "0640"
+  notify: Restart openbao
+
+- name: Env file (PostgreSQL storage connection URL)
+  ansible.builtin.copy:
+    dest: "{{ bao_dir }}/.env"
+    content: |
+      BAO_PG_CONNECTION_URL='{{ bao_pg_url }}'
+    mode: "0600"
+  no_log: true
+  notify: Restart openbao
+
+# ---------- HAProxy (container) cho VIP ----------
+# HAProxy host network bind VIP được cả khi VIP đang nằm ở node kia
+- name: Allow binding the VIP on the BACKUP node
+  ansible.posix.sysctl:
+    name: net.ipv4.ip_nonlocal_bind
+    value: "1"
+    sysctl_file: /etc/sysctl.d/91-smgmt-vip.conf
+    reload: true
+
+- name: Config haproxy.cfg (validated with the HAProxy image)
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: "{{ bao_dir }}/haproxy/haproxy.cfg"
+    mode: "0644"
+    validate: >-
+      docker run --rm -u 0 -v %s:/tmp/haproxy.cfg:ro -v {{ bao_dir }}/tls:/etc/smgmt-tls:ro
+      {{ haproxy_image }} haproxy -c -f /tmp/haproxy.cfg
+  notify: Reload haproxy
+
+- name: Compose file
+  ansible.builtin.template:
+    src: docker-compose.yml.j2
+    dest: "{{ bao_dir }}/docker-compose.yml"
+    mode: "0644"
+
+- name: Start OpenBao + HAProxy
+  community.docker.docker_compose_v2:
+    project_src: "{{ bao_dir }}"
+    state: present
+
+# rc 0 = unsealed, rc 2 = sealed/chưa init, rc 1 = lỗi (chưa lên, sai TLS...)
+- name: Wait for OpenBao API
+  ansible.builtin.command: docker exec {{ bao_container }} bao status -format=json
+  register: bao_status
+  until: bao_status.rc in [0, 2]
+  retries: 30
+  delay: 5
+  changed_when: false
+  failed_when: bao_status.rc not in [0, 2]
+
+- name: Init OpenBao (1 lần, trên {{ bao_init_host }})
+  ansible.builtin.command: >-
+    docker exec {{ bao_container }} bao operator init
+    -recovery-shares={{ bao_recovery_shares }} -recovery-threshold={{ bao_recovery_threshold }} -format=json
+  register: bao_init
+  when:
+    - inventory_hostname == bao_init_host
+    - not (bao_status.stdout | from_json).initialized
+  changed_when: true
+  no_log: true
+
+- name: Save init output (recovery keys + root token) on the control node
+  ansible.builtin.copy:
+    content: "{{ bao_init.stdout }}"
+    dest: "{{ bao_init_file }}"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+  when: bao_init is not skipped
+  no_log: true
+
+# Static seal tự unseal; node chưa init sẽ tự thử lại khi storage đã được init
+- name: Wait until unsealed
+  ansible.builtin.command: docker exec {{ bao_container }} bao status -format=json
+  register: bao_status
+  until: bao_status.rc == 0 and not (bao_status.stdout | from_json).sealed
+  retries: 24
+  delay: 5
+  changed_when: false
+  failed_when: bao_status.rc not in [0, 2]
+
+- name: KV + AppRole for smgmt
+  ansible.builtin.include_tasks: configure.yml
+  when:
+    - bao_configure | bool
+    - inventory_hostname == bao_init_host
+
+# ---------- keepalived (systemd trên host) ----------
+- name: VRRP auth_pass is at most 8 characters
+  ansible.builtin.assert:
+    that: bao_vrrp_pass | length <= 8
+    fail_msg: keepalived chỉ dùng 8 ký tự đầu của auth_pass, đặt vault_vrrp_controller_pass <= 8 ký tự
+    quiet: true
+  no_log: true
+
+- name: Install keepalived
+  ansible.builtin.apt:
+    name: [keepalived, curl]
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Config keepalived.conf
+  ansible.builtin.template:
+    src: keepalived.conf.j2
+    dest: /etc/keepalived/keepalived.conf
+    mode: "0600"
+    validate: keepalived -t -f %s
+  no_log: true   # chứa auth_pass
+  notify: Restart keepalived
+
+- name: Start keepalived
+  ansible.builtin.service:
+    name: keepalived
+    state: started
+    enabled: true
+
+- name: Apply HAProxy/keepalived changes
+  ansible.builtin.meta: flush_handlers
+
+- name: HAProxy health endpoint
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ haproxy_health_port }}/healthz"
+  register: haproxy_health
+  until: haproxy_health.status == 200
+  retries: 12
+  delay: 5
+
+- name: Wait for VRRP election
+  ansible.builtin.pause:
+    seconds: 6
+
+- name: Read addresses on {{ bao_vrrp_interface }}
+  ansible.builtin.command: ip -o -4 addr show dev {{ bao_vrrp_interface }}
+  register: bao_addr
+  changed_when: false
+
+- name: Exactly one controller holds the VIP
+  ansible.builtin.assert:
+    that: >-
+      ansible_play_hosts | map('extract', hostvars, ['bao_addr', 'stdout'])
+      | select('search', ' ' ~ (bao_vip | regex_escape) ~ '/32 ') | list | length == 1
+    fail_msg: "{{ bao_vip }} không nằm trên đúng 1 controller (0 = keepalived FAULT/healthz lỗi, 2 = split-brain VRRP)"
+    success_msg: "{{ bao_vip }} OK"
+  run_once: true
+
+- name: OpenBao through the VIP ({{ bao_fqdn }})
+  ansible.builtin.uri:
+    url: "https://{{ bao_fqdn }}:{{ bao_port }}/v1/sys/health?standbyok=true"
+    ca_path: "{{ pki_dir }}/ca.crt"
+  register: bao_vip_health
+  until: bao_vip_health.status == 200
+  retries: 6
+  delay: 5
+  run_once: true

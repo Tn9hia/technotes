@@ -1,0 +1,8 @@
+{
+  "bip": "{{ docker_bip }}",
+  "default-address-pools": [{ "base": "{{ docker_address_pool }}", "size": 24 }],
+  "userland-proxy": false,
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "50m", "max-file": "3" },
+  "live-restore": true
+}

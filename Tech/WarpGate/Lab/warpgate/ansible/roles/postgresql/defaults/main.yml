@@ -1,0 +1,25 @@
+---
+pg_dir: "{{ base_dir }}/postgresql"
+pg_container: smgmt-postgres
+pg_major: 18
+pg_data: "/var/lib/postgresql/{{ pg_major }}/docker"   # PGDATA trong container
+
+# controllers[0] = primary, còn lại = standby
+pg_role: "{{ 'primary' if inventory_hostname == pg_primary_host else 'standby' }}"
+# Các controller khác primary (standby PG và/hoặc OpenBao): dùng cho pg_hba
+pg_peer_hosts: "{{ groups['controllers'] | difference([pg_primary_host]) }}"
+# false = bỏ qua PostgreSQL trên node standby này (dựng primary trước, thêm standby sau).
+# Đặt theo từng host trong inventory/host_vars/<host>.yml
+pg_standby_enabled: true
+# Tên replication slot của 1 standby = hostname, '-' -> '_'
+pg_slot_name: "{{ inventory_hostname | lower | regex_replace('[^a-z0-9_]', '_') }}"
+
+pg_superuser_password: "{{ vault_pg_superuser_password }}"
+pg_replication_password: "{{ vault_pg_replication_password }}"
+
+# Tuning (VM 4 vCPU / 8 GB)
+pg_max_connections: 200
+pg_shared_buffers: 2GB
+pg_effective_cache_size: 6GB
+pg_wal_keep_size: 1GB
+pg_max_slot_wal_keep_size: 20GB

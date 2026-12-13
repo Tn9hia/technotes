@@ -1,0 +1,44 @@
+---
+# Thứ tự: kiểm tra cert -> OS + Docker (4 VM) -> PostgreSQL -> OpenBao (+ VIP) -> smgmt
+# PostgreSQL 2 giai đoạn: standby bật/tắt bằng pg_standby_enabled (inventory/host_vars)
+- name: Check wildcard certificate files (control node)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tags: [always]
+  tasks:
+    - name: Check certificate files
+      ansible.builtin.import_tasks: tasks/tls_check.yml
+
+- name: Base OS, /32 network and Docker
+  hosts: controllers:edges
+  become: true
+  tags: [base]
+  tasks:
+    - name: Prepare OS
+      ansible.builtin.import_tasks: tasks/base.yml
+  handlers:
+    - name: Base handlers
+      ansible.builtin.import_tasks: handlers/base.yml
+
+- name: PostgreSQL primary/standby
+  hosts: controllers
+  become: true
+  tags: [postgresql]
+  roles:
+    - postgresql
+
+- name: OpenBao (PostgreSQL storage, static seal) + VIP HAProxy/keepalived
+  hosts: controllers
+  become: true
+  tags: [openbao]
+  roles:
+    - openbao
+
+- name: Smgmt (Warpgate whitelabel)
+  hosts: edges
+  become: true
+  tags: [smgmt]
+  roles:
+    - smgmt

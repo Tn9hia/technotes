@@ -1,0 +1,24 @@
+-- Managed by Ansible. Idempotent: chỉ CREATE khi chưa có, password luôn được đồng bộ.
+{% macro lit(s) %}'{{ s | string | replace("'", "''") }}'{% endmacro %}
+
+-- Replication
+SELECT 'CREATE ROLE replicator WITH LOGIN REPLICATION'
+ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'replicator') \gexec
+ALTER ROLE replicator WITH LOGIN REPLICATION PASSWORD {{ lit(pg_replication_password) }};
+-- Replication slot KHÔNG tạo ở đây: standby tự tạo lúc clone (pg_basebackup -C),
+-- tránh slot giữ WAL trên primary trong lúc standby chưa được dựng
+
+{% for db in [
+  {'name': smgmt_db_name, 'user': smgmt_db_user, 'password': smgmt_db_password},
+  {'name': bao_db_name, 'user': bao_db_user, 'password': bao_db_password},
+] %}
+-- {{ db.name }}
+SELECT 'CREATE ROLE "{{ db.user }}" LOGIN'
+ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{{ db.user }}') \gexec
+ALTER ROLE "{{ db.user }}" WITH LOGIN PASSWORD {{ lit(db.password) }};
+SELECT 'CREATE DATABASE "{{ db.name }}" OWNER "{{ db.user }}" ENCODING ''UTF8'''
+ WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '{{ db.name }}') \gexec
+REVOKE ALL ON DATABASE "{{ db.name }}" FROM PUBLIC;
+GRANT CONNECT ON DATABASE "{{ db.name }}" TO "{{ db.user }}";
+
+{% endfor %}

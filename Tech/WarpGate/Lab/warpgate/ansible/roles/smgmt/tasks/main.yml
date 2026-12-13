@@ -1,0 +1,189 @@
+---
+- name: Bootstrap edge must be in this run
+  ansible.builtin.assert:
+    that: smgmt_bootstrap_host in ansible_play_hosts_all
+    fail_msg: "{{ smgmt_bootstrap_host }} phải nằm trong play (không --limit bỏ nó ra)"
+    quiet: true
+  run_once: true
+
+- name: Pull smgmt image
+  ansible.builtin.command: docker pull {{ smgmt_image }}
+  register: smgmt_pull
+  changed_when: "'Downloaded newer image' in smgmt_pull.stdout"
+
+- name: Read UID/GID of the image default user
+  ansible.builtin.command: >-
+    docker run --rm --entrypoint sh {{ smgmt_image }} -c 'echo "$(id -u):$(id -g)"'
+  register: smgmt_ids
+  changed_when: false
+
+- name: Set smgmt UID/GID
+  ansible.builtin.set_fact:
+    smgmt_uid: "{{ smgmt_ids.stdout.split(':')[0] }}"
+    smgmt_gid: "{{ smgmt_ids.stdout.split(':')[1] }}"
+
+- name: Directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default('root') }}"
+    group: "{{ item.group | default('root') }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ smgmt_dir }}", mode: "0750" }
+    - { path: "{{ smgmt_dir }}/tls", owner: "{{ smgmt_uid }}", group: "{{ smgmt_gid }}", mode: "0750" }
+    - { path: "{{ smgmt_dir }}/data", owner: "{{ smgmt_uid }}", group: "{{ smgmt_gid }}", mode: "0750" }
+    - { path: "{{ smgmt_dir }}/data/recordings-scratch", owner: "{{ smgmt_uid }}", group: "{{ smgmt_gid }}", mode: "0750" }
+
+- name: Web UI certificate (cert wildcard)
+  ansible.builtin.copy:
+    src: "{{ tls_local_dir }}/{{ item.src }}"
+    dest: "{{ smgmt_dir }}/tls/{{ item.dest }}"
+    owner: "{{ smgmt_uid }}"
+    group: "{{ smgmt_gid }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: "{{ tls_cert_file }}", dest: tls.crt, mode: "0644" }
+    - { src: "{{ tls_key_file }}", dest: tls.key, mode: "0600" }
+  loop_control:
+    label: "{{ item.dest }}"
+  notify: Restart smgmt
+
+- name: Env file (encryption key, same on every edge)
+  ansible.builtin.copy:
+    dest: "{{ smgmt_dir }}/.env"
+    content: |
+      SMGMT_ENCRYPTION_KEY='{{ smgmt_encryption_key }}'
+    mode: "0600"
+  no_log: true
+  notify: Restart smgmt
+
+- name: Compose file
+  ansible.builtin.template:
+    src: docker-compose.yml.j2
+    dest: "{{ smgmt_dir }}/docker-compose.yml"
+    mode: "0644"
+
+- name: Check smgmt.yaml
+  ansible.builtin.stat:
+    path: "{{ smgmt_dir }}/data/smgmt.yaml"
+  register: smgmt_cfg
+
+# ---------- unattended-setup: chỉ 1 lần, chỉ trên bootstrap edge ----------
+- name: Run unattended-setup on bootstrap edge
+  ansible.builtin.command:
+    # --add-host: container không đọc /etc/hosts của host, DB URL dùng FQDN primary
+    argv: >-
+      {{ ['docker', 'run', '--rm', '-u', smgmt_uid ~ ':' ~ smgmt_gid,
+          '-e', 'SMGMT_ENCRYPTION_KEY', '-e', 'SMGMT_ADMIN_PASSWORD',
+          '-v', smgmt_dir ~ '/data:/data', '-v', pki_dir ~ ':/etc/smgmt-pki:ro']
+         + (cluster_host_entries | map('join', ':') | map('regex_replace', '^', '--add-host=') | list)
+         + [smgmt_image, 'unattended-setup',
+            '--data-path', '/data',
+            '--http-port', smgmt_http_port | string,
+            '--ssh-port', smgmt_ssh_port | string,
+            '--external-host', smgmt_external_host,
+            '--database-url', smgmt_database_url] }}
+  environment:
+    # Bắt buộc có encryption key ngay từ lần init, nếu không credential nằm plaintext trong DB
+    SMGMT_ENCRYPTION_KEY: "{{ smgmt_encryption_key }}"
+    SMGMT_ADMIN_PASSWORD: "{{ smgmt_admin_password }}"
+  when:
+    - inventory_hostname == smgmt_bootstrap_host
+    - not smgmt_cfg.stat.exists
+  changed_when: true
+  no_log: true
+
+# ---------- Copy data dir (smgmt.yaml + SSH host key) sang edge khác ----------
+# Các edge phải chung SSH host key, nếu không user thấy "host key changed"
+- name: Edges missing smgmt.yaml
+  ansible.builtin.set_fact:
+    smgmt_edges_to_seed: >-
+      {{ ansible_play_hosts | difference([smgmt_bootstrap_host])
+         | map('extract', hostvars) | rejectattr('smgmt_cfg.stat.exists')
+         | map(attribute='inventory_hostname') | list }}
+  run_once: true
+
+- name: Seed data dir to other edges
+  when: smgmt_edges_to_seed | length > 0
+  block:
+    - name: Pack data dir on bootstrap edge  # noqa: command-instead-of-module
+      ansible.builtin.command: >-
+        tar -C {{ smgmt_dir }} -czf /root/smgmt-bootstrap.tgz
+        --exclude=data/recordings-scratch data
+      when: inventory_hostname == smgmt_bootstrap_host
+      changed_when: true
+
+    - name: Fetch bootstrap archive to the control node
+      ansible.builtin.fetch:
+        src: /root/smgmt-bootstrap.tgz
+        dest: "{{ local_credentials_dir }}/smgmt-bootstrap.tgz"
+        flat: true
+      when: inventory_hostname == smgmt_bootstrap_host
+
+    - name: Remove remote archive
+      ansible.builtin.file:
+        path: /root/smgmt-bootstrap.tgz
+        state: absent
+      when: inventory_hostname == smgmt_bootstrap_host
+
+    - name: Extract on edges missing data
+      ansible.builtin.unarchive:
+        src: "{{ local_credentials_dir }}/smgmt-bootstrap.tgz"
+        dest: "{{ smgmt_dir }}"
+      when: inventory_hostname in smgmt_edges_to_seed
+
+    - name: Remove local archive
+      ansible.builtin.file:
+        path: "{{ local_credentials_dir }}/smgmt-bootstrap.tgz"
+        state: absent
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+# ---------- Chỉnh smgmt.yaml (giống nhau trên mọi edge) ----------
+- name: Read smgmt.yaml
+  ansible.builtin.slurp:
+    src: "{{ smgmt_dir }}/data/smgmt.yaml"
+  register: smgmt_yaml
+
+- name: Apply config overrides to smgmt.yaml
+  ansible.builtin.copy:
+    dest: "{{ smgmt_dir }}/data/smgmt.yaml"
+    content: >-
+      {{ smgmt_yaml.content | b64decode | from_yaml
+         | combine(smgmt_config_overrides, recursive=true)
+         | to_nice_yaml(indent=2) }}
+    owner: "{{ smgmt_uid }}"
+    group: "{{ smgmt_gid }}"
+    mode: "0600"
+  no_log: true   # chứa database_url có password
+  notify: Restart smgmt
+
+- name: Data dir ownership
+  ansible.builtin.file:
+    path: "{{ smgmt_dir }}/data"
+    owner: "{{ smgmt_uid }}"
+    group: "{{ smgmt_gid }}"
+    recurse: true
+
+# ---------- Start: bootstrap edge trước, các edge khác sau ----------
+- name: Start smgmt
+  community.docker.docker_compose_v2:
+    project_src: "{{ smgmt_dir }}"
+    state: present
+    wait: true
+    wait_timeout: 300
+  throttle: 1
+
+- name: SSH public key of smgmt (import vào authorized_keys của target)
+  ansible.builtin.command: docker exec {{ smgmt_container }} smgmt client-keys
+  register: smgmt_client_keys
+  run_once: true
+  changed_when: false
+  failed_when: false
+
+- name: Show smgmt client keys
+  ansible.builtin.debug:
+    var: smgmt_client_keys.stdout_lines
+  run_once: true

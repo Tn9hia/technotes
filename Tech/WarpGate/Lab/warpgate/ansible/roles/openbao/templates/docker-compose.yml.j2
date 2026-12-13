@@ -1,0 +1,55 @@
+# Managed by Ansible
+name: smgmt-openbao
+
+networks:
+  smgmt:
+    name: {{ docker_network }}
+    external: true
+
+services:
+  openbao:
+    image: {{ bao_image }}
+    container_name: {{ bao_container }}
+    hostname: {{ inventory_hostname }}-openbao
+    user: "{{ bao_uid }}:{{ bao_gid }}"
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    networks: [smgmt]
+    ports:
+      - "{{ node_ip }}:{{ bao_port }}:8200"
+      - "{{ node_ip }}:{{ bao_cluster_port }}:8201"
+    # Storage kết nối primary bằng FQDN (cert wildcard)
+    extra_hosts:
+{% for name, ip in cluster_host_entries %}
+      - "{{ name }}:{{ ip }}"
+{% endfor %}
+    entrypoint: ["bao", "server", "-config=/openbao/config/openbao.hcl"]
+    env_file: .env
+    environment:
+      # Địa chỉ node kia gọi được: tên/IP host, không phải IP container.
+      # api_addr dùng FQDN để khớp cert wildcard; cluster_addr dùng cert nội bộ của OpenBao nên để IP
+      BAO_API_ADDR: https://{{ node_fqdn }}:{{ bao_port }}
+      BAO_CLUSTER_ADDR: https://{{ node_ip }}:{{ bao_cluster_port }}
+      # Cho CLI "docker exec {{ bao_container }} bao ...": gọi 127.0.0.1, verify cert theo tên node
+      BAO_ADDR: https://127.0.0.1:8200
+      BAO_CACERT: /openbao/tls/ca.crt
+      BAO_TLS_SERVER_NAME: {{ node_fqdn }}
+    volumes:
+      - ./config/openbao.hcl:/openbao/config/openbao.hcl:ro
+      - ./tls:/openbao/tls:ro
+      - ./secrets:/openbao/secrets:ro
+      - ./logs:/openbao/logs
+
+  haproxy:
+    image: {{ haproxy_image }}
+    container_name: {{ haproxy_container }}
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    # Host network: bind VIP {{ bao_vip }} trên {{ net_interface }}
+    network_mode: host
+    volumes:
+      # Mount thư mục (không mount file) để reload thấy config mới
+      - ./haproxy:/usr/local/etc/haproxy:ro
+      - ./haproxy-run:/var/run/haproxy
+      # Chỉ dùng ca.crt để verify cert OpenBao khi health check
+      - ./tls:/etc/smgmt-tls:ro

@@ -1,0 +1,21 @@
+---
+- name: Stat certificate files in {{ tls_local_dir }}
+  ansible.builtin.stat:
+    path: "{{ tls_local_dir }}/{{ item }}"
+  loop: ["{{ tls_cert_file }}", "{{ tls_key_file }}", "{{ tls_ca_file }}"]
+  register: tls_files
+
+- name: Certificate files must exist
+  ansible.builtin.assert:
+    that: item.stat.exists
+    fail_msg: "Thiếu {{ item.item }} trong {{ tls_local_dir }} (xem files/tls/README.md)"
+    quiet: true
+  loop: "{{ tls_files.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Create local credentials directory
+  ansible.builtin.file:
+    path: "{{ local_credentials_dir }}"
+    state: directory
+    mode: "0700"

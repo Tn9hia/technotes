@@ -23,9 +23,37 @@ date: 2026-08-19
 | [[Cluster Setup and Hardening]]                 | Cluster Setup + Cluster Hardening                                                                   | 15% + 15% | 32/32    |
 | [[System Hardening]]                            | System Hardening                                                                                    | 10%       | 18/18    |
 | [[Minimize Microservice Vulnerabilities]]       | Minimize Microservice Vulnerabilities                                                               | 20%       | 31/31    |
-| [[Supply Chain Security]]                       | Supply Chain Security                                                                               | 20%       | 7/11     |
-| [[Monitoring Logging and Runtime Security]]     | Monitoring, Logging and Runtime Security                                                            | 20%       | 0/7      |
+| [[Supply Chain Security]]                       | Supply Chain Security                                                                               | 20%       | 11/11    |
+| [[Monitoring Logging and Runtime Security]]     | Monitoring, Logging and Runtime Security                                                            | 20%       | 7/7      |
 
+| Domain (weight)              | Tool / Feature                                     | Phải làm được gì                                                                                   | Ưu tiên                     |
+| ---------------------------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------------- | --------------------------- |
+| **Cluster Setup (10%)**      | `NetworkPolicy`                                    | Default-deny ingress/egress, allow theo label/namespace, chặn egress ra metadata `169.254.169.254` | 🔴 Must                     |
+|                              | `kube-bench`                                       | Chạy CIS benchmark, đọc FAIL rồi fix flag trong manifest của apiserver/kubelet/etcd                | 🔴 Must                     |
+|                              | Ingress + TLS                                      | Tạo TLS secret, gắn vào Ingress                                                                    | 🟡                          |
+|                              | `sha512sum`                                        | Verify binary kubelet/kubectl so với release checksum                                              | 🟡 (điểm dễ ăn)             |
+| **Cluster Hardening (15%)**  | RBAC (`Role`, `ClusterRole`, `kubectl auth can-i`) | Least privilege, gỡ quyền thừa                                                                     | 🔴 Must                     |
+|                              | ServiceAccount                                     | `automountServiceAccountToken: false`, tạo SA riêng                                                | 🔴 Must                     |
+|                              | `kubeadm upgrade`                                  | Upgrade control plane và node (CKA đã cover, ôn nhanh)                                             | 🟡                          |
+|                              | kube-apiserver flags                               | Tắt anonymous auth, `--authorization-mode`, NodeRestriction                                        | 🔴 Must                     |
+| **System Hardening (15%)**   | AppArmor                                           | Load profile bằng `apparmor_parser`, gắn qua `securityContext.appArmorProfile`                     | 🔴 Must                     |
+|                              | seccomp                                            | Profile `RuntimeDefault` / `Localhost` trong `/var/lib/kubelet/seccomp`                            | 🔴 Must                     |
+|                              | Linux basics (`ss`, `systemctl`, `apt`, user mgmt) | Tắt service thừa, đóng port, xoá package                                                           | 🟡                          |
+| **Microservice Vulns (20%)** | Pod Security Admission                             | Label namespace `enforce=restricted/baseline`                                                      | 🔴 Must                     |
+|                              | `securityContext`                                  | `runAsNonRoot`, `readOnlyRootFilesystem`, drop capabilities, `allowPrivilegeEscalation: false`     | 🔴 Must                     |
+|                              | Secrets + `EncryptionConfiguration`                | Encrypt at rest (aescbc/secretbox), dùng `etcdctl` verify                                          | 🔴 Must                     |
+|                              | `RuntimeClass` + gVisor (`runsc`)                  | Chạy pod sandboxed                                                                                 | 🔴 Must                     |
+|                              | Cilium / Istio                                     | Pod-to-pod encryption (WireGuard/mTLS), CiliumNetworkPolicy                                        | 🟡                          |
+|                              | OPA Gatekeeper                                     | ConstraintTemplate + Constraint                                                                    | 🟢 (có thể ra, đừng bỏ hẳn) |
+| **Supply Chain (20%)**       | Trivy                                              | Scan image, lọc theo `--severity HIGH,CRITICAL`, gen SBOM                                          | 🔴 Must                     |
+|                              | `bom` / SBOM (SPDX, CycloneDX)                     | Generate và đọc SBOM để tìm package lỗi                                                            | 🔴 Must                     |
+|                              | `kubesec`, KubeLinter                              | Static analysis manifest                                                                           | 🟡                          |
+|                              | ImagePolicyWebhook                                 | Admission config + kubeconfig cho webhook, `defaultAllow: false`                                   | 🔴 Must (hay ra, dễ toang)  |
+|                              | Dockerfile hardening                               | Pin tag, non-root `USER`, multi-stage, bỏ package thừa                                             | 🟡                          |
+| **Runtime Security (20%)**   | Falco                                              | Đọc alert, sửa rule trong `falco_rules.local.yaml`, đổi output format                              | 🔴 Must                     |
+|                              | Audit Logging                                      | Viết `Policy`, bật flags `--audit-policy-file`, `--audit-log-path` + mount volume                  | 🔴 Must                     |
+|                              | `crictl`                                           | Tìm container theo PID/process, inspect, stop                                                      | 🔴 Must                     |
+|                              | Immutability                                       | Detect pod có shell/write access rồi xoá/sửa                                                       | 🟡                          |
 
 ## Nội dung từng file
 
@@ -49,9 +77,9 @@ date: 2026-08-19
 
 **1. Runtime Security & Threat Detection (20% — Monitoring/Logging/Runtime)**
 
-- **Falco** 🔶 — không được CNCF nêu tên, nhưng là tool runtime detection chuẩn của mọi khoá luyện CKS; exam hay hỏi viết custom rules để detect anomaly (shell trong container, write vào /etc, v.v.). Vẫn phải thuần thục.
-- **Sysdig** (OSS, Falco's parent project) 🔶 — biết cơ bản `sysdig`/`csysdig` để trace syscall, ít khi là câu hỏi chính nhưng hay bị hỏi lồng trong câu Falco.
-- **Tetragon** (Cilium eBPF runtime security) — bonus, KHÔNG có trong curriculum, chưa thấy xuất hiện trong đề thi thật. Biết tồn tại vì đang là trend, không cần luyện tay.
+- **Falco** ✅ — không được CNCF nêu tên, nhưng là tool runtime detection chuẩn của mọi khoá luyện CKS; exam hay hỏi viết custom rules để detect anomaly (shell trong container, write vào /etc, v.v.). Vẫn phải thuần thục.
+- **Sysdig** (OSS, Falco's parent project) ✅ — biết cơ bản `sysdig`/`csysdig` để trace syscall, ít khi là câu hỏi chính nhưng hay bị hỏi lồng trong câu Falco.
+- **Tetragon** ✅ (Cilium eBPF runtime security) — bonus, KHÔNG có trong curriculum, chưa thấy xuất hiện trong đề thi thật. Biết tồn tại vì đang là trend, không cần luyện tay.
 
 **2. OS-level Hardening (10% — System Hardening)**
 
@@ -62,20 +90,20 @@ date: 2026-08-19
 **3. Isolation & Sandboxing (20% — Minimize Microservice Vulnerabilities)**
 
 - CNCF ghi rõ: *"Understand and implement isolation techniques (multi-tenancy, sandboxed containers, etc.)"* ✅ — đây là mục hay bị bỏ sót vì không có tool "tên riêng" trong tiêu đề domain.
-- **gVisor / Kata Containers** 🔶 — setup RuntimeClass, biết khi nào dùng cái nào (gVisor = user-space kernel, nhẹ hơn; Kata = full VM, cô lập mạnh hơn). Hay ra 1 câu setup RuntimeClass + gán vào pod.
+- **gVisor / Kata Containers** ✅ — setup RuntimeClass, biết khi nào dùng cái nào (gVisor = user-space kernel, nhẹ hơn; Kata = full VM, cô lập mạnh hơn). Hay ra 1 câu setup RuntimeClass + gán vào pod.
 - Multi-tenancy: Namespace + ResourceQuota + NetworkPolicy kết hợp.
 
 **4. Policy as Code & Pod Security**
 
-- **OPA / Gatekeeper** 🔶 — không có tên trực tiếp trong văn bản CNCF nhưng là tool admission-control được dạy ở mọi khoá CKS; ConstraintTemplate + Constraint là phần dễ mất điểm nếu không luyện tay. Vẫn phải luyện kỹ.
-- **Kyverno** 🔶 — ít xuất hiện hơn OPA trong đề thi nhưng đáng học vì thực tế dùng nhiều hơn OPA (dễ viết YAML thuần, không cần Rego). Gần đây có xu hướng xuất hiện nhiều hơn trong bộ đề luyện.
+- **OPA / Gatekeeper** ✅ — không có tên trực tiếp trong văn bản CNCF nhưng là tool admission-control được dạy ở mọi khoá CKS; ConstraintTemplate + Constraint là phần dễ mất điểm nếu không luyện tay. Vẫn phải luyện kỹ.
+- **Kyverno** ✅ — ít xuất hiện hơn OPA trong đề thi nhưng đáng học vì thực tế dùng nhiều hơn OPA (dễ viết YAML thuần, không cần Rego). Gần đây có xu hướng xuất hiện nhiều hơn trong bộ đề luyện.
 - **Pod Security Admission (PSA)** ✅ (chính thức, CNCF ghi *"Use appropriate pod security standards"*) — 3 level `privileged/baseline/restricted`, enforce qua namespace label. PSP đã bị xoá từ 1.25+, đừng học PSP nữa.
 
 **5. Image & Supply Chain Security (20% — Supply Chain Security)**
 
 - **Kubesec, KubeLinter** ✅ (chính thức, CNCF nêu tên trực tiếp: *"static analysis of user workloads and container images e.g. Kubesec, KubeLinter"*) — dễ bị xem nhẹ vì note cũ không nhấn mạnh, nhưng đây là 2 tool được gọi tên rõ ràng nhất trong cả curriculum.
-- **Trivy** 🔶 — scan image, phát hiện CVE; không có tên riêng trong văn bản CNCF (curriculum chỉ nói chung "minimize base image footprint") nhưng là tool vulnerability scan chuẩn mọi khoá dạy, must-have.
-- **cosign / sigstore** 🔶 — curriculum ghi *"sign and validate artifacts"* nhưng không nêu tên tool cụ thể; cosign là de facto standard và các năm gần đây xuất hiện ngày càng nhiều trong đề (keyless + key-based signing, verify trong CI, Kyverno `verifyImages`). Nên luyện tay thật sự, không chỉ đọc concept.
+- **Trivy** ✅ — scan image, phát hiện CVE; không có tên riêng trong văn bản CNCF (curriculum chỉ nói chung "minimize base image footprint") nhưng là tool vulnerability scan chuẩn mọi khoá dạy, must-have.
+- **cosign / sigstore** ✅ — curriculum ghi *"sign and validate artifacts"* nhưng không nêu tên tool cụ thể; cosign là de facto standard và các năm gần đây xuất hiện ngày càng nhiều trong đề (keyless + key-based signing, verify trong CI, Kyverno `verifyImages`). Nên luyện tay thật sự, không chỉ đọc concept.
 - **SBOM** ✅ (chính thức, CNCF nêu tên) — SPDX/CycloneDX, tạo bằng Syft, kèm `cosign attach/attest`.
 
 **6. Cluster Hardening (15% — Cluster Hardening + một phần Cluster Setup)**

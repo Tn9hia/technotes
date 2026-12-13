@@ -1,0 +1,18 @@
+# Managed by Ansible - giống nhau trên mọi controller
+# TYPE  DATABASE     USER         ADDRESS            METHOD
+local   all          all                             peer
+{% for h in pg_peer_hosts %}
+# Standby {{ h }} (container masquerade ra IP host)
+hostssl replication  replicator   {{ hostvars[h].node_ip }}/32    scram-sha-256
+{% endfor %}
+{% for h in groups['edges'] %}
+# smgmt trên {{ h }} (masquerade ra IP host edge)
+hostssl {{ smgmt_db_name }}  {{ smgmt_db_user }}  {{ hostvars[h].node_ip }}/32    scram-sha-256
+{% endfor %}
+{% for h in pg_peer_hosts %}
+# OpenBao trên {{ h }} (chạy ngay từ giai đoạn 1, không phụ thuộc PG standby)
+hostssl {{ bao_db_name }}  {{ bao_db_user }}  {{ hostvars[h].node_ip }}/32    scram-sha-256
+{% endfor %}
+# OpenBao cùng node với primary: đi hairpin qua IP host nên nguồn là IP container
+hostssl {{ bao_db_name }}  {{ bao_db_user }}  {{ hostvars[pg_primary_host].docker_subnet }}    scram-sha-256
+host    all          all          0.0.0.0/0          reject

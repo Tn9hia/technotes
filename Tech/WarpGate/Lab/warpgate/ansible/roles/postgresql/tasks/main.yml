@@ -1,0 +1,103 @@
+---
+# Giai đoạn 1: node standby chưa bật -> không đụng gì tới PostgreSQL trên node này
+- name: Skip PostgreSQL on this standby (pg_standby_enabled=false)
+  ansible.builtin.meta: end_host
+  when:
+    - pg_role == 'standby'
+    - not (pg_standby_enabled | bool)
+
+- name: Pull PostgreSQL image
+  ansible.builtin.command: docker pull {{ pg_image }}
+  register: pg_pull
+  changed_when: "'Downloaded newer image' in pg_pull.stdout"
+
+- name: Read UID/GID of user postgres in the image
+  ansible.builtin.command: >-
+    docker run --rm --entrypoint sh {{ pg_image }} -c 'echo "$(id -u postgres):$(id -g postgres)"'
+  register: pg_ids
+  changed_when: false
+
+- name: Set postgres UID/GID
+  ansible.builtin.set_fact:
+    pg_uid: "{{ pg_ids.stdout.split(':')[0] }}"
+    pg_gid: "{{ pg_ids.stdout.split(':')[1] }}"
+
+- name: Directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default('root') }}"
+    group: "{{ item.group | default('root') }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ pg_dir }}", mode: "0750" }
+    - { path: "{{ pg_dir }}/conf", mode: "0755" }
+    - { path: "{{ pg_dir }}/tls", mode: "0755" }
+    # Home của user postgres trong image (chứa .pgpass + PGDATA)
+    - { path: "{{ pg_dir }}/data", owner: "{{ pg_uid }}", group: "{{ pg_gid }}", mode: "0700" }
+
+- name: TLS (cert wildcard)
+  ansible.builtin.copy:
+    src: "{{ tls_local_dir }}/{{ item.src }}"
+    dest: "{{ pg_dir }}/tls/{{ item.dest }}"
+    owner: "{{ pg_uid }}"
+    group: "{{ pg_gid }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: "{{ tls_ca_file }}", dest: ca.crt, mode: "0644" }
+    - { src: "{{ tls_cert_file }}", dest: node.crt, mode: "0644" }
+    - { src: "{{ tls_key_file }}", dest: node.key, mode: "0600" }
+  loop_control:
+    label: "{{ item.dest }}"
+  notify: Restart postgresql
+
+- name: Config postgresql.conf
+  ansible.builtin.template:
+    src: postgresql.conf.j2
+    dest: "{{ pg_dir }}/conf/postgresql.conf"
+    mode: "0644"
+  notify: Restart postgresql
+
+- name: Config pg_hba.conf
+  ansible.builtin.template:
+    src: pg_hba.conf.j2
+    dest: "{{ pg_dir }}/conf/pg_hba.conf"
+    mode: "0644"
+  notify: Reload postgresql
+
+- name: Pgpass for replication (walreceiver + pg_basebackup)
+  ansible.builtin.copy:
+    dest: "{{ pg_dir }}/data/.pgpass"
+    content: "{{ pg_primary_fqdn }}:{{ pg_port }}:replication:replicator:{{ pg_replication_password }}\n"
+    owner: "{{ pg_uid }}"
+    group: "{{ pg_gid }}"
+    mode: "0600"
+  no_log: true
+
+- name: Env file (superuser password, only used by initdb on the primary)
+  ansible.builtin.copy:
+    dest: "{{ pg_dir }}/.env"
+    content: |
+      POSTGRES_PASSWORD='{{ pg_superuser_password }}'
+    mode: "0600"
+  no_log: true
+
+- name: Compose file
+  ansible.builtin.template:
+    src: docker-compose.yml.j2
+    dest: "{{ pg_dir }}/docker-compose.yml"
+    mode: "0644"
+
+- name: Check existing PGDATA
+  ansible.builtin.stat:
+    path: "{{ pg_dir }}/data/{{ pg_major }}/docker/PG_VERSION"
+  register: pg_version_file
+
+# Linear strategy: primary làm xong (role, DB) rồi standby mới clone
+- name: Primary
+  ansible.builtin.include_tasks: primary.yml
+  when: pg_role == 'primary'
+
+- name: Standby
+  ansible.builtin.include_tasks: standby.yml
+  when: pg_role == 'standby'
